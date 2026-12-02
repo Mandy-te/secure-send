@@ -93,6 +93,7 @@ function errText(e) {
   if (/fetch|network|Failed to/i.test(m)) return 'Pas de connexion internet. Réessaie.';
   if (/JWT|expired|session/i.test(m)) return 'Session expirée : reconnecte-toi.';
   if (/row-level security|permission/i.test(m)) return "Ce compte n'a pas le droit de faire ça.";
+  if (/captcha/i.test(m)) return 'Vérification anti-robot refusée. Recharge la page et réessaie.';
   return m || 'Une erreur est survenue.';
 }
 
@@ -495,6 +496,41 @@ function confirmSheet(text, action, id) {
   openSheet(`<h3>Confirmer</h3><p>${esc(text)}</p><div class="foot"><button class="btn" data-a="close">Annuler</button><button class="btn danger" data-a="${action}" data-id="${esc(id)}" data-confirmed="1">Supprimer</button></div>`);
 }
 
+/* ---------- vérification anti-robot (hCaptcha) ----------
+   Supabase exige un jeton captcha à la connexion (réglage partagé avec Boutik Lakay).
+   Même clé de site que Boutik Lakay ; le widget est invisible. */
+const CAPTCHA_SITEKEY = 'b31e411c-e0f6-4e38-9b58-218611dca382';
+let captchaLoad = null, captchaWidget = null;
+function loadCaptcha() {
+  if (captchaLoad) return captchaLoad;
+  captchaLoad = new Promise((resolve, reject) => {
+    if (window.hcaptcha) { resolve(window.hcaptcha); return; }
+    window.ssCaptchaReady = () => resolve(window.hcaptcha);
+    const sc = document.createElement('script');
+    sc.src = 'https://js.hcaptcha.com/1/api.js?render=explicit&onload=ssCaptchaReady';
+    sc.async = true; sc.defer = true;
+    sc.onerror = () => reject(new Error('captcha indisponible'));
+    document.head.appendChild(sc);
+    setTimeout(() => reject(new Error('captcha trop lent')), 20000);
+  });
+  return captchaLoad;
+}
+async function captchaToken() {
+  if (!CAPTCHA_SITEKEY || window.__MOCK_SB__) return undefined;
+  let api;
+  try { api = await loadCaptcha(); }
+  catch (e) { captchaLoad = null; throw new Error("La vérification anti-robot n'a pas pu se charger. Vérifie ta connexion et réessaie."); }
+  if (captchaWidget === null) {
+    const box = document.createElement('div'); box.id = 'ss-captcha'; document.body.appendChild(box);
+    captchaWidget = api.render(box, { sitekey: CAPTCHA_SITEKEY, size: 'invisible' });
+  }
+  let r;
+  try { r = await api.execute(captchaWidget, { async: true }); }
+  catch (e) { api.reset(captchaWidget); throw new Error('Vérification anti-robot échouée. Réessaie.'); }
+  api.reset(captchaWidget); // un jeton ne sert qu'une fois
+  return r && r.response;
+}
+
 /* ---------- connexion ---------- */
 function viewLogin(msg) {
   return `<div class="login"><img class="login-logo" src="logo.png" alt="Secure Send Group"><p class="muted" style="margin:0 0 18px">Gestion des abonnements</p>
@@ -595,7 +631,9 @@ document.addEventListener('click', async (e) => {
     case 'forgot': {
       const email = (document.querySelector('form[data-form=login] [name=email]') || {}).value || '';
       if (!email.trim()) { toast("Écris d'abord ton email."); break; }
-      const { error } = await sb.auth.resetPasswordForEmail(email.trim().toLowerCase(), { redirectTo: location.origin + location.pathname });
+      let token;
+      try { token = await captchaToken(); } catch (err) { toast(err.message); break; }
+      const { error } = await sb.auth.resetPasswordForEmail(email.trim().toLowerCase(), { redirectTo: location.origin + location.pathname, captchaToken: token });
       toast(error ? errText(error) : 'Email de réinitialisation envoyé.');
       break;
     }
@@ -609,7 +647,9 @@ document.addEventListener('submit', async (e) => {
   const btn = f.querySelector('[type=submit]'); if (btn) btn.disabled = true;
   try {
     if (kind === 'login') {
-      const { data, error } = await sb.auth.signInWithPassword({ email: d.email.trim().toLowerCase(), password: d.password });
+      let token;
+      try { token = await captchaToken(); } catch (err) { S.loginMsg = err.message; render(); return; }
+      const { data, error } = await sb.auth.signInWithPassword({ email: d.email.trim().toLowerCase(), password: d.password, options: { captchaToken: token } });
       if (error) { S.loginMsg = /invalid/i.test(error.message) ? 'Email ou mot de passe incorrect.' : errText(error); render(); return; }
       S.loginMsg = ''; await afterSignIn(data.user);
     } else if (kind === 'newpass') {
